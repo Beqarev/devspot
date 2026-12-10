@@ -4,3 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+eframe = "0.38.0"
+egui = "0.38.0"
+global-hotkey = "0.11.0"
+nucleo-matcher = "0.3.1"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "process", "sync", "time", "macros"] }
+arboard = "3.7.0"
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+async-trait = "0.1.92"
+uuid = { version = "1.29.3", features = ["v4"] }
+chrono = "0.4.44"
+base64 = "0.23.1"

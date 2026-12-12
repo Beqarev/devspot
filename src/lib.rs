@@ -1,5 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod core;
+pub mod ffi;
 pub mod plugins;
-pub mod ui;
+
+uniffi::setup_scaffolding!();

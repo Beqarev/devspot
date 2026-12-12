@@ -20,3 +20,8 @@
 
 # Local agent configs
 .agents/
+
+# Swift / App bundle build outputs
+/macos-ui/.build/
+/macos-ui/Generated/
+/dist/

@@ -1,116 +1,106 @@
 # `devspot` Architecture
 
 ## Overview
-`devspot` is a fast, keyboard-driven floating developer spotlight launcher for macOS written in Rust (`edition = "2024"`). It runs an `eframe` / `egui` borderless always-on-top window on the main thread, toggles visibility via a global `Option + Space` hotkey, and executes all plugin queries, filesystem discovery, shell commands, and Docker/process operations off the UI thread on a `tokio` multi-threaded runtime.
+`devspot` is a fast, keyboard-driven floating Spotlight replacement and developer launcher for macOS split into two strictly decoupled layers:
+1. **`devspot-core` (Rust, `edition = "2024"`):** Headless core library (`staticlib`, `cdylib`, `rlib`) owning all 5 plugins, `tokio` multi-threaded async execution, `nucleo-matcher` fuzzy ranking, `ConfigStore` hot-reload, subprocess execution, and a `UniFFI` procedural-macro boundary (`src/ffi.rs`).
+2. **`DevSpotApp` (`macos-ui/`, Swift 6 + AppKit + SwiftUI):** Native borderless floating `NSPanel` using `NSVisualEffectView` vibrancy (`.hudWindow` / `.popover`), Carbon global `Option + Space` hotkey registration, and `NSPasteboard` clipboard integration.
+
+`devspot-core` has zero UI dependencies (`eframe`/`egui` are prohibited). SwiftUI contains zero plugin, ranking, path-inspection, or formatting business logic.
 
 ## Crate Dependencies (`Cargo.toml`)
-- `eframe = "0.38.0"` & `egui = "0.38.0"` — Borderless, floating, always-on-top spotlight UI (`App::logic`, `App::ui`, `App::clear_color`).
-- `global-hotkey = "0.11.0"` — Global `Option + Space` (`Modifiers::ALT` + `Code::Space`) shortcut registration on macOS.
+- `uniffi = { version = "0.30", features = ["cli", "tokio"] }` — Proc-macro FFI bindings (`#[derive(uniffi::Record)]`, `#[derive(uniffi::Enum)]`, `#[derive(uniffi::Object)]`, `#[derive(uniffi::Error)]`, `#[uniffi::export]`) and workspace `uniffi-bindgen` CLI binary.
 - `nucleo-matcher = "0.3.1"` — Helix-grade fuzzy matching and score ranking.
-- `tokio = { version = "1.54.1", features = ["rt-multi-thread", "process", "sync", "time", "macros"] }` — Background async runtime for plugin queries, `spawn_blocking` filesystem scans, and subprocess execution.
-- `arboard = "3.7.0"` — Cross-platform clipboard integration.
+- `tokio = { version = "1.54.1", features = ["rt-multi-thread", "process", "sync", "time", "macros"] }` — Multi-threaded async runtime owned by `DevSpotEngine` for plugin queries, `spawn_blocking` filesystem scans, and subprocess execution.
 - `anyhow = "1.0.105"` & `thiserror = "2.0.21"` — Structured error handling without `.unwrap()` or `.expect()` in production code.
 - `async-trait = "0.1.92"` — Async methods on `LauncherPlugin` and `CommandRunner` trait objects.
-- `uuid = { version = "1.29.3", features = ["v4"] }` — UUIDv4 generation.
-- `chrono = "0.4.44"` — Unix timestamp parsing and UTC/local ISO-8601 formatting.
-- `base64 = "0.23.1"` — Base64 encoding and decoding.
 - `serde = { version = "1.0.230", features = ["derive"] }` & `toml = "1.0"` — Typed deserialization of `~/.config/devspot/config.toml` into `DevSpotConfig`.
-- `walkdir = "2.5.1"` — Bounded-depth directory traversal for local project/Git repository discovery inside `tokio::task::spawn_blocking`.
+- `walkdir = "2.5.1"` — Bounded-depth directory traversal inside `tokio::task::spawn_blocking`.
 
-## Module Structure
+## Workspace & Module Structure
 ```text
+Cargo.toml                          # devspot-core (staticlib, cdylib, rlib) + uniffi-bindgen bin
+uniffi.toml                         # Swift Sendable value-type generation settings
+scripts/
+└── build-swift-bindings.sh         # Builds libdevspot_core.{a,dylib} & regenerates macos-ui/Generated/
 src/
-├── lib.rs                 # Public crate exports (core, plugins, ui)
-├── main.rs                # ConfigStore init, Tokio runtime, 5-plugin registration, eframe launch
+├── lib.rs                          # uniffi::setup_scaffolding!(), deny(unwrap_used, expect_used), core/ffi/plugins
+├── ffi.rs                          # UniFFI boundary: DevSpotEngine, FfiActionItem, FfiSearchResponse, FfiExecutionOutcome, FfiError
+├── bin/
+│   └── uniffi-bindgen.rs           # Workspace uniffi::uniffi_bindgen_main() CLI entrypoint
 ├── core/
 │   ├── mod.rs
-│   ├── command.rs         # CommandOutput, CommandRunner (run, run_in_dir, spawn_detached), TokioCommandRunner
-│   ├── config.rs          # DevSpotConfig, EditorConfig, CustomCommandConfig, ConfigStore (RwLock<(u64, DevSpotConfig)>)
-│   ├── plugin.rs          # LauncherPlugin (+ overview_hints, secondary_actions), ActionItem, ExecutionOutcome (+ ShowActions)
-│   ├── registry.rs        # PluginRegistry: dynamic overview_hints, prefix routing, unprefixed merge, secondary_actions
-│   ├── runtime.rs         # WorkerRequest (+ SecondaryActions) / UiEvent (+ ActionMenu) + tokio worker loop
-│   └── terminal.rs        # macOS terminal launcher (Terminal, ITerm, Warp, Ghostty) + shell/AppleScript escaping
-├── ui/
-│   ├── mod.rs
-│   ├── app.rs             # DevSpotApp, ActionMenuState sub-menu overlay (Tab/Cmd+K & ShowActions), dynamic footer hints
-│   └── hotkey.rs          # GlobalHotKeyManager (main thread) + listener std::thread
+│   ├── command.rs                  # CommandOutput, CommandRunner (run, run_in_dir, spawn_detached), TokioCommandRunner
+│   ├── config.rs                   # DevSpotConfig, ConfigStore (RwLock<(u64, DevSpotConfig)> + reload)
+│   ├── plugin.rs                   # LauncherPlugin, ActionItem, ExecutionOutcome, PluginError
+│   ├── registry.rs                 # PluginRegistry: overview hints, prefix routing, unprefixed merge, nucleo ranking
+│   └── terminal.rs                 # macOS terminal launcher (Terminal, ITerm, Warp, Ghostty) + shell/AppleScript escaping
 └── plugins/
     ├── mod.rs
-    ├── custom_commands.rs # CustomCommandsPlugin: cmd, config (open/reload/copy path), direct 1-word triggers
-    ├── dev_utils.rs       # DevUtilsPlugin: uuid, epoch, b64, b64d
-    ├── docker.rs          # DockerPlugin: docker/dk container toggle + secondary_actions menu
-    ├── port_killer.rs     # PortKillerPlugin: macOS TCP lsof scanner + kill -9
-    └── repo_opener.rs     # RepoOpenerPlugin: repo/p walkdir discovery + 30s/revision cache + ShowActions
+    ├── app_launcher.rs             # AppLauncherPlugin: macOS .app discovery (app / unprefixed) + secondary actions
+    ├── config_cmd.rs               # ConfigPlugin: config (open/reload/copy path)
+    ├── docker.rs                   # DockerPlugin: docker/dk container toggle + secondary_actions menu
+    ├── file_search.rs              # FileSearchPlugin: bounded file/document discovery (file/f / unprefixed) + secondary actions
+    └── repo_opener.rs              # RepoOpenerPlugin: repo/p walkdir discovery + 30s/revision cache + ShowActions
+macos-ui/
+├── Package.swift                   # SwiftPM manifest (DevSpotCoreFFI + DevSpotCore + DevSpotApp, no xcodebuild)
+├── Generated/                      # Output of scripts/build-swift-bindings.sh
+│   ├── FFI/
+│   │   ├── shim.c
+│   │   └── include/
+│   │       ├── devspot_coreFFI.h
+│   │       └── module.modulemap
+│   ├── Swift/
+│   │   └── devspot_core.swift
+│   └── lib/
+│       └── libdevspot_core.a
+└── Sources/DevSpotApp/
+    ├── DevSpotAppMain.swift        # @main app lifecycle, accessory activation policy
+    ├── PanelController.swift       # Borderless non-activating floating NSPanel (680pt x <=460pt)
+    ├── GlobalHotkeyManager.swift   # Carbon Option + Space global hotkey toggle
+    ├── VisualEffectView.swift      # NSVisualEffectView wrapper (.hudWindow & .popover)
+    ├── DesignTokens.swift          # DESIGN.md color, typography, spacing, radius, SF Symbol mappings
+    ├── LauncherViewModel.swift     # @MainActor state & async UniFFI task bridge + NSPasteboard
+    ├── SpotlightView.swift         # Root HUD container + dimmed background list + popover overlay
+    ├── SearchBarView.swift         # 56pt search input, docker mode pill, Screen 3 breadcrumb chip
+    ├── ResultRowView.swift         # 44pt Screen 1 single-line result row
+    ├── DockerRowView.swift         # 48pt Screen 2 two-line container row
+    ├── ActionPopoverView.swift     # 280pt Screen 3 bottom-right contextual action menu
+    └── FooterBarView.swift         # 34pt dynamic footer bar
 ```
 
 ## Core Abstractions (`src/core/`)
 
 ### `LauncherPlugin` Trait (`src/core/plugin.rs`)
-Plugins are isolated `Send + Sync` modules with zero dependency on `egui` or `eframe`:
+Plugins remain `Send + Sync` modules with zero dependency on `uniffi` or UI types:
 - `fn id(&self) -> &'static str`
 - `fn display_name(&self) -> &'static str`
 - `fn prefixes(&self) -> &'static [&'static str]`
 - `fn matches(&self, query: &str) -> bool`
 - `async fn query(&self, query: &str) -> Result<Vec<ActionItem>, PluginError>`
 - `async fn execute(&self, item: &ActionItem) -> Result<ExecutionOutcome, PluginError>`
-- `fn overview_hints(&self) -> Vec<(String, String, String)>` — Optional `(prefix_payload, title, subtitle)` overview rows.
-- `async fn secondary_actions(&self, item: &ActionItem) -> Result<Option<(String, Vec<ActionItem>)>, PluginError>` — Optional contextual action menu (`Tab` / `Cmd+K`).
+- `fn overview_hints(&self) -> Vec<(String, String, String)>`
+- `async fn secondary_actions(&self, item: &ActionItem) -> Result<Option<(String, Vec<ActionItem>)>, PluginError>`
 
-### Data Models
-- **`ActionItem`**: `id: String`, `plugin_id: &'static str`, `title: String`, `subtitle: String`, `badge: Option<String>`, `payload: String`, `score_hint: Option<u32>`, `has_secondary_actions: bool`.
-- **`ExecutionOutcome`**:
-  - `CopyToClipboard { text: String, notice: Option<String>, hide_after: bool }`
-  - `RunCommand { notice: Option<String>, refresh_query: bool, hide_after: bool }`
-  - `ShowActions { title: String, items: Vec<ActionItem> }`
-  - `HideWindow`
-  - `Refresh`
-- **`PluginError`**: `thiserror::Error` variants `InvalidInput(String)`, `CommandFailed { command: String, reason: String }`, `PermissionDenied(String)`, `Clipboard(String)`, `Internal(#[from] anyhow::Error)`.
+### Shared Infrastructure (`src/core/`)
+- **Subprocess Seam (`command.rs`):** `TokioCommandRunner` implements `run`, `run_in_dir`, and `spawn_detached` (`Stdio::null()`, detached child lifecycle).
+- **Terminal Launcher (`terminal.rs`):** Supports `TerminalApp::{Terminal, ITerm, Warp, Ghostty}` with POSIX `shell_escape` and `applescript_escape`.
+- **Configuration & Cache Invalidation (`config.rs`):** `ConfigStore` wraps `std::sync::RwLock<(u64, DevSpotConfig)>` pointing to `~/.config/devspot/config.toml`; monotonic `u64` revision invalidates plugin caches without lock contention across `.await`.
+- **`PluginRegistry` (`registry.rs`):** Case-insensitive prefix routing, unprefixed Spotlight fan-out with overview merging, `nucleo_matcher` fuzzy ranking, and `secondary_actions` delegation.
 
-### Shared Subprocess Seam (`src/core/command.rs`)
-- Promotes `CommandOutput`, `CommandRunner`, and `TokioCommandRunner` out of `port_killer.rs` (re-exported from `port_killer.rs` for compatibility).
-- `CommandRunner::run_in_dir(program, args, cwd)` defaults to `self.run(program, args)`.
-- `CommandRunner::spawn_detached(program, args, cwd)` defaults to `self.run_in_dir(program, args, cwd)` so `run`-only test mocks compile unchanged.
-- `TokioCommandRunner::spawn_detached` uses `Stdio::null()` without `kill_on_drop(true)` and returns immediately once the OS accepts the child process.
+## UniFFI Boundary & Threading Model (`src/ffi.rs`)
 
-### macOS Terminal Launcher (`src/core/terminal.rs`)
-- Supports `TerminalApp::{Terminal, ITerm, Warp, Ghostty}`:
-  - `open_directory`: invokes `open -a <AppName> <dir>` via `CommandRunner::spawn_detached`.
-  - `run_interactive_command`: uses AppleScript (`Terminal`, `iTerm`), `open -na Ghostty --args`, or `Terminal.app` fallback for `Warp` (which lacks a `do script` AppleScript dictionary).
-- `shell_escape` uses POSIX single-quote escaping (`'` -> `'\''`); `applescript_escape` escapes `\` and `"` (and strips control newlines/CRs) before embedding inside AppleScript double-quoted strings.
+1. **`DevSpotEngine` Ownership:** `DevSpotEngine::new()` initializes a multi-threaded `tokio::runtime::Runtime`, loads `ConfigStore::load_or_default_graceful` (capturing any parse error in `startup_warning`), constructs `TokioCommandRunner`, and registers all 5 plugins (`app_launcher`, `file_search`, `repo_opener`, `docker`, `config`).
+2. **Async Tokio Bridge (`self.runtime.spawn` + `oneshot`):**
+   - Swift calls `try await engine.search(...)`, `execute(...)`, and `secondaryActions(...)` from Swift concurrency threads (`@MainActor` `LauncherViewModel` dispatching background `Task`s).
+   - Exported `async fn`s spawn plugin work onto `DevSpotEngine`'s dedicated multi-thread `tokio::runtime::Runtime`, guard the `JoinHandle` with an `AbortOnDrop` RAII wrapper (propagating Swift `Task` cancellation immediately), and await a `tokio::sync::oneshot::Receiver` (which polls via atomic `Waker` with no thread-local Tokio reactor requirement, preventing `"there is no reactor running"` panics).
+3. **UI-Ready Display Mapping:** `src/ffi.rs` translates internal `ActionItem`s into `FfiActionItem` (with `FfiItemCategory`, `FfiIconHint`, `FfiStatusDot`, `action_hint`, `shortcut_hint`, `is_destructive`) and `FfiSearchResponse` (`mode_prefix`, `mode_count_label`, `footer_left`, `footer_primary_label`, `footer_secondary_label`). Overview row activation emits `FfiExecutionOutcome::PrefillQuery`.
 
-### Configuration & Cache Invalidation (`src/core/config.rs`)
-- `ConfigStore` wraps `std::sync::RwLock<(u64, DevSpotConfig)>` pointing to `~/.config/devspot/config.toml`.
-- Using `std::sync::RwLock` keeps `LauncherPlugin::matches(&self, query)` fast and synchronous, recovers cleanly from lock poisoning without `.unwrap()`, and is never held across `.await`.
-- `ConfigStore::reload()` reads and parses TOML inside `tokio::task::spawn_blocking`, updating state and incrementing the monotonic `u64` revision only on valid parse. Plugins like `RepoOpenerPlugin` compare their cached `config_revision` against `ConfigStore::snapshot().0` for zero-coupling cache invalidation.
-- Startup parse errors surface as a non-fatal `StatusBanner::Error` while falling back to `DevSpotConfig::default()`.
-
-### `PluginRegistry` (`src/core/registry.rs`)
-- Maintains `Vec<Arc<dyn LauncherPlugin>>` and a case-insensitive prefix map.
-- Builds overview items dynamically from each plugin's `overview_hints()`.
-- Unprefixed queries fan out to `matches`-positive plugins AND merge `overview_items()` (suppressing duplicate overview rows when a concrete item from the same `(plugin_id, payload)` matched), then filter and rank with `nucleo_matcher::Matcher`.
-- `secondary_actions(&self, item)` delegates contextual action menu generation to `item.plugin_id`.
-
-## Threading & Async Channel Protocol (`src/core/runtime.rs` & `src/ui/`)
-
-1. **Main Thread (`eframe` + `global-hotkey`):**
-   - `GlobalHotKeyManager::new()` is created and owned on the main thread on macOS.
-   - `DevSpotApp` implements `eframe::App` (`logic`, `ui`, `clear_color`, `on_exit`) and never performs blocking I/O, `block_on`, or blocking channel `recv()`.
-2. **Dedicated Hotkey Listener (`std::thread` in `src/ui/hotkey.rs`):**
-   - Listens on `GlobalHotKeyEvent::receiver().recv()`, sends `UiEvent::ToggleVisibility`, and calls `ctx.request_repaint()` so `App::logic()` wakes even when `ViewportCommand::Visible(false)` is active.
-3. **Background `tokio` Worker (`src/core/runtime.rs`):**
-   - Handles `WorkerRequest::{Query, Execute, SecondaryActions, Shutdown}` and emits `UiEvent::{QueryResults, QueryError, Executed, ExecutionError, ActionMenu, StatusNotice}` followed by `ctx.request_repaint()`.
-   - `DevSpotApp` discards stale `QueryResults`, `QueryError`, and `ActionMenu` events whose `request_id != self.current_request_id`.
-4. **Action Sub-Menu Overlay (`src/ui/app.rs`):**
-   - `ActionMenuState` activates on `UiEvent::ActionMenu` (`Tab` / `Cmd+K`) or `ExecutionOutcome::ShowActions` (`Enter` on a project).
-   - While open, `Up`/`Down` navigate sub-actions, `Enter`/click executes and closes the menu, and `Esc` returns to search results (restoring query focus) without hiding the window.
-
-## Plugins (`src/plugins/`)
-1. **Dev Utilities (`dev_utils.rs`):** `uuid`, `epoch`, `b64`, `b64d`.
-2. **TCP Port Killer (`port_killer.rs`):** `port [filter]` — async `lsof` + `kill -9 <pid>`.
-3. **Repo / Project Opener (`repo_opener.rs`):** `repo` / `p` — `walkdir` inside `spawn_blocking` with 30s TTL + `config_revision` cache; `Enter` / `Tab` opens per-project action menu (Editors, Terminal, Finder, Copy Path).
-4. **Docker Controller (`docker.rs`):** `docker` / `dk` — `docker ps -a` parser, `is_safe_docker_id` `[0-9a-fA-F]{12,64}` allowlist, `Enter` Start/Stop toggle, `Tab`/`Cmd+K` contextual menu (Start/Stop, Restart, Logs in Terminal, Shell in Terminal for running containers, Copy ID, Remove for stopped containers).
-5. **Custom Commands & Config (`custom_commands.rs`):** `cmd`, `config`, and dynamic direct 1-word `matches` triggers from `DevSpotConfig::commands` supporting `url`, `app`, and `shell` (`in_terminal` vs detached), plus `config` (Open, Reload, Copy Path).
+## Swift Bindings & SwiftPM Build Pipeline (`scripts/build-swift-bindings.sh` & `macos-ui/Package.swift`)
+Built strictly with `cargo` and Apple SwiftPM (`swift build --package-path macos-ui`) with no `xcodebuild` dependency:
+1. `cargo build --lib` produces `libdevspot_core.a` (`staticlib`) and `libdevspot_core.dylib` (`cdylib`).
+2. `cargo run --bin uniffi-bindgen -- generate --library target/<profile>/libdevspot_core.dylib --language swift` emits `devspot_core.swift`, `devspot_coreFFI.h`, and `devspot_coreFFI.modulemap` (copied as `module.modulemap` alongside `shim.c` in `macos-ui/Generated/FFI/`).
+3. `Package.swift` defines `DevSpotCoreFFI` (C module), `DevSpotCore` (generated Swift target in `.swiftLanguageMode(.v5)`), and `DevSpotApp` (Swift 6 executable statically linking `Generated/lib/libdevspot_core.a`, `AppKit`, and `Carbon`).
 
 ## macOS Permission & Error Handling Policy
-- **Zero `.unwrap()` / `.expect()` in production code.** Enforced via `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]` in `src/lib.rs` and `#![deny(clippy::unwrap_used, clippy::expect_used)]` in `src/main.rs`.
-- Hotkey/Accessibility errors, clipboard failures, invalid `config.toml` syntax, offline Docker daemon errors, and `kill -9` `Operation not permitted` errors all surface cleanly in `StatusBanner::Error`.
+- **Zero `.unwrap()` / `.expect()` in production Rust code.** Enforced via `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]` in `src/lib.rs` and `#![deny(clippy::unwrap_used, clippy::expect_used)]` in `src/bin/uniffi-bindgen.rs`.
+- Invalid `config.toml` syntax surfaces via `DevSpotEngine::startup_warning()`, while Carbon hotkey failures, offline Docker daemon errors, and subprocess/clipboard errors surface as non-blocking banners in `SpotlightView`.

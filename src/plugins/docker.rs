@@ -151,18 +151,11 @@ impl LauncherPlugin for DockerPlugin {
     }
 
     fn overview_hints(&self) -> Vec<(String, String, String)> {
-        vec![
-            (
-                "docker".to_string(),
-                "docker [filter]".to_string(),
-                "List Docker containers, toggle start/stop, or open logs/shell".to_string(),
-            ),
-            (
-                "dk".to_string(),
-                "dk [filter]".to_string(),
-                "Quick alias for Docker container controller".to_string(),
-            ),
-        ]
+        vec![(
+            "docker".to_string(),
+            "docker".to_string(),
+            "Manage Docker containers".to_string(),
+        )]
     }
 
     async fn query(&self, query: &str) -> Result<Vec<ActionItem>, PluginError> {

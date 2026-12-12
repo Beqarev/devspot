@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use walkdir::WalkDir;
 
 use crate::core::command::CommandRunner;
-use crate::core::config::{ConfigStore, EditorConfig, expand_tilde};
+use crate::core::config::{ConfigStore, EditorConfig, expand_tilde, format_display_path};
 use crate::core::plugin::{ActionItem, ExecutionOutcome, LauncherPlugin, PluginError};
 use crate::core::terminal;
 
@@ -258,18 +258,6 @@ pub fn discover_projects(roots: &[PathBuf], max_depth: usize) -> Vec<ProjectEntr
     projects
 }
 
-fn format_display_path(path: &Path, home_dir: Option<&Path>) -> String {
-    if let Some(home) = home_dir
-        && let Ok(rel) = path.strip_prefix(home)
-    {
-        if rel.as_os_str().is_empty() {
-            return "~".to_string();
-        }
-        return format!("~/{}", rel.display());
-    }
-    path.display().to_string()
-}
-
 fn is_macos_app_installed(app_name: &str) -> bool {
     let trimmed = app_name.trim();
     if trimmed.is_empty() {
@@ -333,18 +321,11 @@ impl LauncherPlugin for RepoOpenerPlugin {
     }
 
     fn overview_hints(&self) -> Vec<(String, String, String)> {
-        vec![
-            (
-                "repo".to_string(),
-                "repo [filter]".to_string(),
-                "Discover local Git repositories and project directories".to_string(),
-            ),
-            (
-                "p".to_string(),
-                "p [filter]".to_string(),
-                "Quick alias to open local projects in an editor or terminal".to_string(),
-            ),
-        ]
+        vec![(
+            "repo".to_string(),
+            "repo".to_string(),
+            "Open local projects".to_string(),
+        )]
     }
 
     async fn query(&self, query: &str) -> Result<Vec<ActionItem>, PluginError> {

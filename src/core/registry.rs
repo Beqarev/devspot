@@ -70,6 +70,11 @@ impl PluginRegistry {
             .map(Arc::clone)
     }
 
+    pub fn matched_prefix(&self, raw_query: &str) -> Option<String> {
+        self.extract_matched_prefix(raw_query.trim())
+            .map(|(prefix, _)| prefix)
+    }
+
     pub fn route(&self, raw_query: &str) -> Vec<Arc<dyn LauncherPlugin>> {
         let trimmed = raw_query.trim();
         if trimmed.is_empty() {
@@ -243,6 +248,10 @@ fn score_action_item(
         .into_iter()
         .flatten()
         .max()
+        .or_else(|| {
+            let combined = format!("{} {}", item.subtitle, item.title);
+            pattern.score(Utf32Str::new(&combined, buf), matcher)
+        })
 }
 
 fn filter_and_rank_items(items: Vec<ActionItem>, needle: &str) -> Vec<ActionItem> {
@@ -589,14 +598,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatches_real_plugins_case_insensitively_and_disambiguates_b64_vs_b64d() {
-        use crate::plugins::dev_utils::DevUtilsPlugin;
-        use crate::plugins::port_killer::{CommandOutput, CommandRunner, PortKillerPlugin};
+    async fn dispatches_real_plugins_case_insensitively_and_supports_spotlight_search() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
 
-        struct FixedPortRunner;
+        use crate::core::command::{CommandOutput, CommandRunner};
+        use crate::core::config::{ConfigStore, DevSpotConfig};
+        use crate::plugins::app_launcher::AppLauncherPlugin;
+        use crate::plugins::config_cmd::ConfigPlugin;
+        use crate::plugins::docker::DockerPlugin;
+        use crate::plugins::file_search::FileSearchPlugin;
+
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        struct FixedDockerRunner;
 
         #[async_trait]
-        impl CommandRunner for FixedPortRunner {
+        impl CommandRunner for FixedDockerRunner {
             async fn run(
                 &self,
                 _program: &str,
@@ -604,48 +622,100 @@ mod tests {
             ) -> Result<CommandOutput, PluginError> {
                 Ok(CommandOutput {
                     status_success: true,
-                    stdout: b"COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nnode 4242 beqa 21u IPv4 0x1 0t0 TCP *:3000 (LISTEN)\n".to_vec(),
+                    stdout: b"aaaaaaaaaaaa\tpg-local\tpostgres:16\trunning\tUp 10m\t5432/tcp\n"
+                        .to_vec(),
                     stderr: vec![],
                 })
             }
         }
 
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("devspot-reg-real-{nanos}-{seq}"));
+        let apps_dir = dir.join("Applications");
+        let downloads_dir = dir.join("Downloads");
+        std::fs::create_dir_all(apps_dir.join("Cursor.app").join("Contents")).expect("cursor app");
+        std::fs::create_dir_all(&downloads_dir).expect("downloads");
+        std::fs::write(downloads_dir.join("BEQA_CV.pdf"), "cv").expect("cv");
+
+        let cfg = DevSpotConfig {
+            app_roots: vec![apps_dir.to_string_lossy().to_string()],
+            file_roots: vec![downloads_dir.to_string_lossy().to_string()],
+            ..DevSpotConfig::default()
+        };
+        let store = Arc::new(ConfigStore::new(dir.join("config.toml"), cfg));
+        let runner: Arc<dyn CommandRunner> = Arc::new(FixedDockerRunner);
+
         let mut registry = PluginRegistry::new();
         registry
-            .register(Arc::new(DevUtilsPlugin::new()))
-            .expect("register dev_utils");
+            .register(Arc::new(AppLauncherPlugin::new(
+                Arc::clone(&store),
+                Arc::clone(&runner),
+            )))
+            .expect("register app_launcher");
         registry
-            .register(Arc::new(PortKillerPlugin::new(Arc::new(FixedPortRunner))))
-            .expect("register port_killer");
+            .register(Arc::new(FileSearchPlugin::new(
+                Arc::clone(&store),
+                Arc::clone(&runner),
+            )))
+            .expect("register file_search");
+        registry
+            .register(Arc::new(DockerPlugin::new(
+                Arc::clone(&store),
+                Arc::clone(&runner),
+            )))
+            .expect("register docker");
+        registry
+            .register(Arc::new(ConfigPlugin::new(store, runner)))
+            .expect("register config");
 
-        let uuid_res = registry.query_and_rank("UUID").await.expect("UUID");
-        assert_eq!(uuid_res.len(), 1);
-        assert_eq!(uuid_res[0].plugin_id, "dev_utils");
-        assert_eq!(uuid_res[0].badge.as_deref(), Some("UUID"));
+        let app_res = registry.query_and_rank("APP cur").await.expect("APP cur");
+        assert_eq!(app_res.len(), 1);
+        assert_eq!(app_res[0].plugin_id, "app_launcher");
+        assert_eq!(app_res[0].title, "Cursor");
 
-        let port_res = registry.query_and_rank("Port").await.expect("Port");
-        assert_eq!(port_res.len(), 1);
-        assert_eq!(port_res[0].plugin_id, "port_killer");
-        assert_eq!(port_res[0].payload, "4242");
+        let file_res = registry.query_and_rank("F cv").await.expect("F cv");
+        assert_eq!(file_res.len(), 1);
+        assert_eq!(file_res[0].plugin_id, "file_search");
+        assert_eq!(file_res[0].title, "BEQA_CV.pdf");
 
-        let b64_res = registry.query_and_rank("B64 test").await.expect("B64");
-        assert_eq!(b64_res.len(), 1);
-        assert_eq!(b64_res[0].id, "dev_utils:b64");
-        assert_eq!(b64_res[0].title, "dGVzdA==");
+        let file_prefix_res = registry.query_and_rank("FILE cv").await.expect("FILE cv");
+        assert_eq!(file_prefix_res.len(), 1);
+        assert_eq!(file_prefix_res[0].plugin_id, "file_search");
 
-        let b64d_res = registry
-            .query_and_rank("B64D dGVzdA==")
+        let cfg_res = registry.query_and_rank("CONFIG").await.expect("CONFIG");
+        assert_eq!(cfg_res.len(), 3);
+        assert_eq!(cfg_res[0].plugin_id, "config");
+
+        let dk_res = registry.query_and_rank("DK").await.expect("DK");
+        assert_eq!(dk_res.len(), 1);
+        assert_eq!(dk_res[0].plugin_id, "docker");
+
+        // Unprefixed Spotlight search across apps & files
+        let unprefixed_app = registry
+            .query_and_rank("cursor")
             .await
-            .expect("B64D");
-        assert_eq!(b64d_res.len(), 1);
-        assert_eq!(b64d_res[0].id, "dev_utils:b64d");
-        assert_eq!(b64d_res[0].title, "test");
+            .expect("unprefixed cursor");
+        assert!(
+            unprefixed_app
+                .iter()
+                .any(|i| i.plugin_id == "app_launcher" && i.title == "Cursor")
+        );
 
-        let b64_ws = registry
-            .query_and_rank("b64   hello world  ")
+        let combined_file = registry
+            .query_and_rank("downloads cv")
             .await
-            .expect("B64 preserves trailing and leading whitespace");
-        assert_eq!(b64_ws[0].title, "ICBoZWxsbyB3b3JsZCAg");
+            .expect("combined folder + filename");
+        assert!(
+            combined_file
+                .iter()
+                .any(|i| i.plugin_id == "file_search" && i.title == "BEQA_CV.pdf")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -736,22 +806,80 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_query_and_rank_calls_over_arc_registry_succeed() {
-        use crate::plugins::dev_utils::DevUtilsPlugin;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use crate::core::command::{CommandOutput, CommandRunner};
+        use crate::core::config::{ConfigStore, DevSpotConfig};
+        use crate::plugins::app_launcher::AppLauncherPlugin;
+        use crate::plugins::config_cmd::ConfigPlugin;
+        use crate::plugins::file_search::FileSearchPlugin;
+
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        struct NoopRunner;
+
+        #[async_trait]
+        impl CommandRunner for NoopRunner {
+            async fn run(
+                &self,
+                _program: &str,
+                _args: &[&str],
+            ) -> Result<CommandOutput, PluginError> {
+                Ok(CommandOutput {
+                    status_success: true,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("devspot-reg-conc-{nanos}-{seq}"));
+        let apps_dir = dir.join("Applications");
+        let docs_dir = dir.join("Documents");
+        std::fs::create_dir_all(apps_dir.join("Cursor.app").join("Contents")).expect("cursor");
+        std::fs::create_dir_all(&docs_dir).expect("docs");
+        std::fs::write(docs_dir.join("Notes.md"), "notes").expect("notes");
+
+        let cfg = DevSpotConfig {
+            app_roots: vec![apps_dir.to_string_lossy().to_string()],
+            file_roots: vec![docs_dir.to_string_lossy().to_string()],
+            ..DevSpotConfig::default()
+        };
+        let store = Arc::new(ConfigStore::new(dir.join("config.toml"), cfg));
+        let runner: Arc<dyn CommandRunner> = Arc::new(NoopRunner);
 
         let mut registry = PluginRegistry::new();
         registry
-            .register(Arc::new(DevUtilsPlugin::new()))
-            .expect("register dev_utils");
+            .register(Arc::new(AppLauncherPlugin::new(
+                Arc::clone(&store),
+                Arc::clone(&runner),
+            )))
+            .expect("register app_launcher");
+        registry
+            .register(Arc::new(FileSearchPlugin::new(
+                Arc::clone(&store),
+                Arc::clone(&runner),
+            )))
+            .expect("register file_search");
+        registry
+            .register(Arc::new(ConfigPlugin::new(store, runner)))
+            .expect("register config");
         let registry = Arc::new(registry);
 
         let queries = [
             "",
-            "uuid",
-            "epoch 0",
-            "b64 rust",
-            "b64d cnVzdA==",
-            "epc",
-            "UUID",
+            "app",
+            "app cursor",
+            "file",
+            "f notes",
+            "config",
+            "cursor",
             "   ",
         ];
 
@@ -770,6 +898,8 @@ mod tests {
             let items = res.unwrap_or_else(|e| panic!("query `{query}` failed: {e}"));
             assert!(!items.is_empty(), "expected results for `{query}`");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -985,18 +1115,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_five_plugins_register_and_suppress_duplicate_custom_command_overview() {
+    async fn all_five_plugins_register_search_spotlight_and_invalidate_on_config_reload() {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
 
         use crate::core::command::{CommandOutput, CommandRunner};
-        use crate::core::config::{
-            ConfigStore, CustomCommandConfig, CustomCommandKind, DevSpotConfig,
-        };
-        use crate::plugins::custom_commands::CustomCommandsPlugin;
-        use crate::plugins::dev_utils::DevUtilsPlugin;
+        use crate::core::config::{ConfigStore, DevSpotConfig};
+        use crate::plugins::app_launcher::AppLauncherPlugin;
+        use crate::plugins::config_cmd::ConfigPlugin;
         use crate::plugins::docker::DockerPlugin;
-        use crate::plugins::port_killer::PortKillerPlugin;
+        use crate::plugins::file_search::FileSearchPlugin;
         use crate::plugins::repo_opener::RepoOpenerPlugin;
 
         static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1024,19 +1152,19 @@ mod tests {
             .unwrap_or(0);
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("devspot-reg-{nanos}-{seq}"));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let cfg_path = dir.join("config.toml");
+        let apps_dir = dir.join("Applications");
+        let files_dir = dir.join("Documents");
+        let repos_dir = dir.join("Projects");
+        std::fs::create_dir_all(apps_dir.join("Cursor.app").join("Contents")).expect("cursor");
+        std::fs::create_dir_all(&files_dir).expect("files dir");
+        std::fs::write(files_dir.join("DesignSpec.pdf"), "pdf").expect("spec");
+        std::fs::create_dir_all(repos_dir.join("devspot").join(".git")).expect("repo");
 
+        let cfg_path = dir.join("config.toml");
         let cfg = DevSpotConfig {
-            commands: vec![CustomCommandConfig {
-                trigger: "gh".to_string(),
-                title: "Open GitHub".to_string(),
-                subtitle: None,
-                kind: CustomCommandKind::Url,
-                target: "https://github.com".to_string(),
-                in_terminal: false,
-                cwd: None,
-            }],
+            project_roots: vec![repos_dir.to_string_lossy().to_string()],
+            app_roots: vec![apps_dir.to_string_lossy().to_string()],
+            file_roots: vec![files_dir.to_string_lossy().to_string()],
             ..DevSpotConfig::default()
         };
         let store = Arc::new(ConfigStore::new(cfg_path.clone(), cfg));
@@ -1044,11 +1172,17 @@ mod tests {
 
         let mut registry = PluginRegistry::new();
         registry
-            .register(Arc::new(DevUtilsPlugin::new()))
-            .expect("dev_utils");
+            .register(Arc::new(AppLauncherPlugin::new(
+                Arc::clone(&store),
+                Arc::clone(&runner),
+            )))
+            .expect("app_launcher");
         registry
-            .register(Arc::new(PortKillerPlugin::new(Arc::clone(&runner))))
-            .expect("port_killer");
+            .register(Arc::new(FileSearchPlugin::new(
+                Arc::clone(&store),
+                Arc::clone(&runner),
+            )))
+            .expect("file_search");
         registry
             .register(Arc::new(RepoOpenerPlugin::new(
                 Arc::clone(&store),
@@ -1062,60 +1196,94 @@ mod tests {
             )))
             .expect("docker");
         registry
-            .register(Arc::new(CustomCommandsPlugin::new(
-                Arc::clone(&store),
-                runner,
-            )))
-            .expect("custom_commands");
+            .register(Arc::new(ConfigPlugin::new(Arc::clone(&store), runner)))
+            .expect("config");
 
         assert_eq!(registry.plugins().len(), 5);
 
-        // Empty query dynamically includes custom command overview hints
+        // Empty query dynamically includes all plugin overview hints
         let overview = registry.query_and_rank("").await.expect("overview");
-        assert!(
-            overview
-                .iter()
-                .any(|item| item.id == "overview:custom_commands:gh")
-        );
-        assert!(
-            overview
-                .iter()
-                .any(|item| item.id == "overview:custom_commands:cmd")
-        );
+        assert_eq!(overview.len(), 5);
+        for expected_id in [
+            "overview:app_launcher:app",
+            "overview:file_search:file",
+            "overview:repo_opener:repo",
+            "overview:docker:docker",
+            "overview:config:config",
+        ] {
+            assert!(
+                overview.iter().any(|item| item.id == expected_id),
+                "missing overview item `{expected_id}`"
+            );
+        }
 
-        let gh_results = registry.query_and_rank("gh").await.expect("query gh");
-        assert!(!gh_results.is_empty());
-        assert_eq!(gh_results[0].id, "custom_commands:run:0");
-        assert!(
-            !gh_results
-                .iter()
-                .any(|item| item.id == "overview:custom_commands:gh")
-        );
+        // Unprefixed Spotlight queries surface apps and files
+        let app_results = registry.query_and_rank("cursor").await.expect("cursor");
+        assert!(!app_results.is_empty());
+        assert_eq!(app_results[0].plugin_id, "app_launcher");
 
-        let epc_results = registry.query_and_rank("epc").await.expect("query epc");
-        assert!(!epc_results.is_empty());
-        assert!(epc_results[0].title.starts_with("epoch"));
+        let file_results = registry
+            .query_and_rank("designspec")
+            .await
+            .expect("designspec");
+        assert!(!file_results.is_empty());
+        assert_eq!(file_results[0].plugin_id, "file_search");
 
-        // Reloading config dynamically updates overview_hints()
+        // Add new app and file, then reload config to invalidate plugin caches
+        std::fs::create_dir_all(apps_dir.join("Ghostty.app").join("Contents")).expect("ghostty");
+        std::fs::write(files_dir.join("Syllabus.md"), "# syllabus").expect("syllabus");
         std::fs::write(
             &cfg_path,
-            "[[commands]]\ntrigger = \"linear\"\ntitle = \"Linear\"\nkind = \"url\"\ntarget = \"https://linear.app\"\n",
+            format!(
+                "project_roots = [\"{}\"]\napp_roots = [\"{}\"]\nfile_roots = [\"{}\"]\n",
+                repos_dir.to_string_lossy(),
+                apps_dir.to_string_lossy(),
+                files_dir.to_string_lossy(),
+            ),
         )
         .expect("write updated config");
         store.reload().await.expect("reload config");
 
-        let updated_overview = registry.query_and_rank("").await.expect("updated overview");
+        let new_app = registry.query_and_rank("ghostty").await.expect("ghostty");
         assert!(
-            updated_overview
+            new_app
                 .iter()
-                .any(|item| item.id == "overview:custom_commands:linear")
+                .any(|item| item.plugin_id == "app_launcher" && item.title == "Ghostty")
         );
+
+        let new_file = registry.query_and_rank("syllabus").await.expect("syllabus");
         assert!(
-            !updated_overview
+            new_file
                 .iter()
-                .any(|item| item.id == "overview:custom_commands:gh")
+                .any(|item| item.plugin_id == "file_search" && item.title == "Syllabus.md")
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matched_prefix_returns_lowercased_prefix_when_present() {
+        let mut registry = PluginRegistry::new();
+        registry
+            .register(Arc::new(MockPlugin {
+                id: "docker",
+                name: "Docker",
+                prefixes: &["docker", "dk"],
+                items: vec![],
+            }))
+            .expect("register docker");
+
+        assert_eq!(registry.matched_prefix(""), None);
+        assert_eq!(registry.matched_prefix("   "), None);
+        assert_eq!(registry.matched_prefix("postgres"), None);
+        assert_eq!(
+            registry.matched_prefix("docker"),
+            Some("docker".to_string())
+        );
+        assert_eq!(
+            registry.matched_prefix("  DOCKER pg "),
+            Some("docker".to_string())
+        );
+        assert_eq!(registry.matched_prefix("DK ps"), Some("dk".to_string()));
     }
 }

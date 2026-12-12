@@ -18,39 +18,17 @@ pub struct EditorConfig {
     pub app: Option<String>,
 }
 
-/// Execution mode for a user-defined custom command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CustomCommandKind {
-    Url,
-    App,
-    Shell,
-}
-
-/// User-defined launcher command loaded from `config.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomCommandConfig {
-    pub trigger: String,
-    pub title: String,
-    #[serde(default)]
-    pub subtitle: Option<String>,
-    pub kind: CustomCommandKind,
-    pub target: String,
-    #[serde(default)]
-    pub in_terminal: bool,
-    #[serde(default)]
-    pub cwd: Option<String>,
-}
-
 /// Top-level `devspot` configuration persisted at `~/.config/devspot/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DevSpotConfig {
     pub project_roots: Vec<String>,
     pub max_scan_depth: usize,
+    pub app_roots: Vec<String>,
+    pub file_roots: Vec<String>,
+    pub file_max_depth: usize,
     pub terminal: TerminalApp,
     pub editors: Vec<EditorConfig>,
-    pub commands: Vec<CustomCommandConfig>,
 }
 
 impl Default for DevSpotConfig {
@@ -63,6 +41,17 @@ impl Default for DevSpotConfig {
                 "~/RiderProjects".to_string(),
             ],
             max_scan_depth: 3,
+            app_roots: vec![
+                "/Applications".to_string(),
+                "/System/Applications".to_string(),
+                "~/Applications".to_string(),
+            ],
+            file_roots: vec![
+                "~/Desktop".to_string(),
+                "~/Documents".to_string(),
+                "~/Downloads".to_string(),
+            ],
+            file_max_depth: 4,
             terminal: TerminalApp::Terminal,
             editors: vec![
                 EditorConfig {
@@ -90,7 +79,6 @@ impl Default for DevSpotConfig {
                     app: Some("Antigravity".to_string()),
                 },
             ],
-            commands: Vec::new(),
         }
     }
 }
@@ -110,6 +98,19 @@ pub fn expand_tilde(path: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(path)
+}
+
+/// Replaces a leading `home_dir` prefix with `~` / `~/...` for display.
+pub fn format_display_path(path: &Path, home_dir: Option<&Path>) -> String {
+    if let Some(home) = home_dir
+        && let Ok(rel) = path.strip_prefix(home)
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
 }
 
 /// Returns the default configuration file path (`$HOME/.config/devspot/config.toml`).
@@ -135,8 +136,25 @@ project_roots = [
   "~/RiderProjects",
 ]
 
-# Maximum directory traversal depth inside each root.
+# Maximum directory traversal depth inside each project root.
 max_scan_depth = 3
+
+# Directories scanned for macOS .app bundles.
+app_roots = [
+  "/Applications",
+  "/System/Applications",
+  "~/Applications",
+]
+
+# Directories scanned for documents and local files.
+file_roots = [
+  "~/Desktop",
+  "~/Documents",
+  "~/Downloads",
+]
+
+# Maximum directory traversal depth inside each file root.
+file_max_depth = 4
 
 # Default macOS terminal ("terminal", "iterm", "warp", "ghostty").
 terminal = "terminal"
@@ -165,16 +183,6 @@ name = "Antigravity"
 command = "agy"
 app = "Antigravity"
 args = []
-
-# Custom launcher commands:
-# [[commands]]
-# trigger = "gh"
-# title = "Open GitHub"
-# subtitle = "https://github.com"
-# kind = "url"       # "url" | "app" | "shell"
-# target = "https://github.com"
-# in_terminal = false
-# cwd = "~/Desktop/Projects"
 "#
 }
 
@@ -355,6 +363,24 @@ mod tests {
     }
 
     #[test]
+    fn format_display_path_abbreviates_home_and_falls_back() {
+        let home = Path::new("/Users/beqa");
+        assert_eq!(format_display_path(home, Some(home)), "~");
+        assert_eq!(
+            format_display_path(Path::new("/Users/beqa/Documents/cv.pdf"), Some(home)),
+            "~/Documents/cv.pdf"
+        );
+        assert_eq!(
+            format_display_path(Path::new("/Applications/Safari.app"), Some(home)),
+            "/Applications/Safari.app"
+        );
+        assert_eq!(
+            format_display_path(Path::new("/Users/beqa/Documents"), None),
+            "/Users/beqa/Documents"
+        );
+    }
+
+    #[test]
     fn load_or_default_graceful_surfaces_parse_error_without_panicking() {
         let dir = unique_temp_dir("graceful");
         let cfg_path = dir.join("config.toml");
@@ -401,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_full_custom_toml_across_terminals_editors_and_commands() {
+    fn parses_full_custom_toml_across_terminals_editors_app_and_file_roots() {
         for (term_str, expected_term) in [
             ("iterm", TerminalApp::ITerm),
             ("warp", TerminalApp::Warp),
@@ -411,6 +437,9 @@ mod tests {
                 r#"
 project_roots = ["~/Code", "/opt/repos"]
 max_scan_depth = 4
+app_roots = ["/Applications", "~/Apps"]
+file_roots = ["~/Docs", "/tmp/files"]
+file_max_depth = 6
 terminal = "{term_str}"
 
 [[editors]]
@@ -418,38 +447,37 @@ name = "Zed"
 command = "zed"
 args = ["--wait"]
 app = "Zed"
-
-[[commands]]
-trigger = "gh"
-title = "GitHub"
-subtitle = "Open GitHub"
-kind = "url"
-target = "https://github.com"
-
-[[commands]]
-trigger = "top"
-title = "Activity"
-kind = "shell"
-target = "htop"
-in_terminal = true
-cwd = "~/Code"
 "#
             );
 
             let parsed: DevSpotConfig = toml::from_str(&raw).expect("parse custom config");
             assert_eq!(parsed.project_roots, vec!["~/Code", "/opt/repos"]);
             assert_eq!(parsed.max_scan_depth, 4);
+            assert_eq!(parsed.app_roots, vec!["/Applications", "~/Apps"]);
+            assert_eq!(parsed.file_roots, vec!["~/Docs", "/tmp/files"]);
+            assert_eq!(parsed.file_max_depth, 6);
             assert_eq!(parsed.terminal, expected_term);
             assert_eq!(parsed.editors.len(), 1);
             assert_eq!(parsed.editors[0].name, "Zed");
             assert_eq!(parsed.editors[0].args, vec!["--wait"]);
             assert_eq!(parsed.editors[0].app.as_deref(), Some("Zed"));
-            assert_eq!(parsed.commands.len(), 2);
-            assert_eq!(parsed.commands[0].kind, CustomCommandKind::Url);
-            assert_eq!(parsed.commands[1].kind, CustomCommandKind::Shell);
-            assert!(parsed.commands[1].in_terminal);
-            assert_eq!(parsed.commands[1].cwd.as_deref(), Some("~/Code"));
         }
+    }
+
+    #[test]
+    fn legacy_commands_field_is_ignored_gracefully() {
+        let raw = r#"
+max_scan_depth = 5
+
+[[commands]]
+trigger = "gh"
+title = "GitHub"
+kind = "url"
+target = "https://github.com"
+"#;
+        let parsed: DevSpotConfig = toml::from_str(raw).expect("legacy config parses");
+        assert_eq!(parsed.max_scan_depth, 5);
+        assert_eq!(parsed.file_max_depth, 4);
     }
 
     #[tokio::test]
@@ -466,7 +494,7 @@ cwd = "~/Code"
 
         std::fs::write(
             &cfg_path,
-            "max_scan_depth = 5\nterminal = \"iterm\"\n[[commands]]\ntrigger = \"gh\"\ntitle = \"GitHub\"\nkind = \"url\"\ntarget = \"https://github.com\"\n",
+            "max_scan_depth = 5\nterminal = \"iterm\"\nfile_max_depth = 7\n",
         )
         .expect("write valid toml");
 
@@ -474,7 +502,7 @@ cwd = "~/Code"
         assert_eq!(rev, 1);
         assert_eq!(store.config().max_scan_depth, 5);
         assert_eq!(store.config().terminal, TerminalApp::ITerm);
-        assert_eq!(store.config().commands.len(), 1);
+        assert_eq!(store.config().file_max_depth, 7);
 
         // Second valid reload increments monotonically to 2
         std::fs::write(&cfg_path, "max_scan_depth = 8\nterminal = \"ghostty\"\n")

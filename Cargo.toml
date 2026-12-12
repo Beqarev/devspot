@@ -1,21 +1,23 @@
 [package]
-name = "devspot"
+name = "devspot-core"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "devspot_core"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
 [dependencies]
-eframe = "0.38.0"
-egui = "0.38.0"
-global-hotkey = "0.11.0"
 nucleo-matcher = "0.3.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "process", "sync", "time", "macros"] }
-arboard = "3.7.0"
 anyhow = "1.0.105"
 thiserror = "2.0.21"
 async-trait = "0.1.92"
-uuid = { version = "1.29.3", features = ["v4"] }
-chrono = "0.4.44"
-base64 = "0.23.1"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.0"
 walkdir = "2.5.1"
+uniffi = { version = "0.30", features = ["cli", "tokio"] }

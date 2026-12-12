@@ -11,11 +11,21 @@ pub enum StatusBanner {
     Error(String),
 }
 
+/// Contextual sub-menu state triggered via `Tab` / `Cmd+K` or `ExecutionOutcome::ShowActions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionMenuState {
+    pub title: String,
+    pub items: Vec<ActionItem>,
+    pub selected_index: usize,
+    pub scroll_to_selection: bool,
+}
+
 /// Spotlight launcher window state and `eframe::App` implementation.
 pub struct DevSpotApp {
     pub query: String,
     pub results: Vec<ActionItem>,
     pub selected_index: usize,
+    pub action_menu: Option<ActionMenuState>,
     pub visible: bool,
     pub focus_input_on_show: bool,
     pub current_request_id: u64,
@@ -42,6 +52,7 @@ impl DevSpotApp {
             query: String::new(),
             results: Vec::new(),
             selected_index: 0,
+            action_menu: None,
             visible: true,
             focus_input_on_show: true,
             current_request_id: 0,
@@ -56,6 +67,7 @@ impl DevSpotApp {
     }
 
     fn dispatch_query(&mut self) {
+        self.action_menu = None;
         self.current_request_id = self.current_request_id.wrapping_add(1);
         let request = WorkerRequest::Query {
             request_id: self.current_request_id,
@@ -68,12 +80,26 @@ impl DevSpotApp {
         }
     }
 
+    fn dispatch_secondary_actions(&mut self, item: ActionItem) {
+        let request = WorkerRequest::SecondaryActions {
+            request_id: self.current_request_id,
+            item,
+        };
+        if let Err(err) = self.req_tx.try_send(request) {
+            self.status = Some(StatusBanner::Error(format!(
+                "Failed to load actions: {err}"
+            )));
+        }
+    }
+
     fn hide_window(&mut self, ctx: &egui::Context) {
+        self.action_menu = None;
         self.visible = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     fn show_window(&mut self, ctx: &egui::Context) {
+        self.action_menu = None;
         self.visible = true;
         self.focus_input_on_show = true;
         self.move_cursor_to_end = true;
@@ -127,16 +153,75 @@ impl DevSpotApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        let (esc, down, up, enter) = ctx.input_mut(|i| {
+        if self.action_menu.is_some() {
+            let (esc, down, up, enter, _tab) = ctx.input_mut(|i| {
+                let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                let down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+                let up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+                let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                let tab = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                (esc, down, up, enter, tab)
+            });
+
+            if esc {
+                self.action_menu = None;
+                self.focus_input_on_show = true;
+                self.move_cursor_to_end = true;
+                return;
+            }
+
+            if let Some(menu) = self.action_menu.as_mut() {
+                if down && !menu.items.is_empty() {
+                    let next = (menu.selected_index + 1).min(menu.items.len() - 1);
+                    if next != menu.selected_index {
+                        menu.selected_index = next;
+                        menu.scroll_to_selection = true;
+                    }
+                }
+
+                if up && menu.selected_index > 0 {
+                    menu.selected_index -= 1;
+                    menu.scroll_to_selection = true;
+                }
+            }
+
+            if enter {
+                let selected = self
+                    .action_menu
+                    .as_ref()
+                    .and_then(|menu| menu.items.get(menu.selected_index).cloned());
+                self.action_menu = None;
+                if let Some(item) = selected {
+                    self.activate_item(item);
+                }
+                self.focus_input_on_show = true;
+                self.move_cursor_to_end = true;
+            }
+            return;
+        }
+
+        let (esc, down, up, enter, open_actions) = ctx.input_mut(|i| {
             let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
             let down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
             let up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
             let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-            (esc, down, up, enter)
+            let tab = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+            let cmd_k = i.consume_key(egui::Modifiers::COMMAND, egui::Key::K);
+            (esc, down, up, enter, tab || cmd_k)
         });
 
         if esc {
+            self.action_menu = None;
             self.hide_window(ctx);
+            return;
+        }
+
+        if open_actions {
+            if let Some(item) = self.results.get(self.selected_index).cloned()
+                && item.has_secondary_actions
+            {
+                self.dispatch_secondary_actions(item);
+            }
             return;
         }
 
@@ -157,6 +242,77 @@ impl DevSpotApp {
             self.activate_item(item);
         }
     }
+}
+
+fn render_action_row(
+    ui: &mut egui::Ui,
+    item: &ActionItem,
+    is_selected: bool,
+    scroll_to: &mut bool,
+) -> egui::Response {
+    let row_fill = if is_selected {
+        egui::Color32::from_rgb(52, 64, 92)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let row_stroke = if is_selected {
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(98, 132, 204))
+    } else {
+        egui::Stroke::NONE
+    };
+
+    let row_response = egui::Frame::new()
+        .fill(row_fill)
+        .stroke(row_stroke)
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(&item.title)
+                            .strong()
+                            .size(15.0)
+                            .color(egui::Color32::from_rgb(240, 242, 248)),
+                    );
+                    ui.label(
+                        egui::RichText::new(&item.subtitle)
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(165, 170, 185)),
+                    );
+                });
+
+                if let Some(badge) = &item.badge {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(44, 46, 58))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(badge)
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(175, 195, 235)),
+                                );
+                            });
+                    });
+                }
+            });
+        })
+        .response
+        .interact(egui::Sense::click());
+
+    if is_selected && *scroll_to {
+        row_response.scroll_to_me(None);
+        *scroll_to = false;
+    }
+
+    if row_response.hovered() && !is_selected {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    row_response
 }
 
 impl eframe::App for DevSpotApp {
@@ -186,8 +342,22 @@ impl eframe::App for DevSpotApp {
                         self.status = Some(StatusBanner::Error(message));
                     }
                 }
+                UiEvent::ActionMenu {
+                    request_id,
+                    title,
+                    items,
+                } => {
+                    if request_id == self.current_request_id && !items.is_empty() {
+                        self.action_menu = Some(ActionMenuState {
+                            title,
+                            items,
+                            selected_index: 0,
+                            scroll_to_selection: false,
+                        });
+                    }
+                }
                 UiEvent::Executed {
-                    request_id: _,
+                    request_id,
                     outcome,
                 } => match outcome {
                     ExecutionOutcome::CopyToClipboard {
@@ -220,6 +390,16 @@ impl eframe::App for DevSpotApp {
                         }
                         if hide_after {
                             self.hide_window(ctx);
+                        }
+                    }
+                    ExecutionOutcome::ShowActions { title, items } => {
+                        if request_id == self.current_request_id && !items.is_empty() {
+                            self.action_menu = Some(ActionMenuState {
+                                title,
+                                items,
+                                selected_index: 0,
+                                scroll_to_selection: false,
+                            });
                         }
                     }
                     ExecutionOutcome::HideWindow => {
@@ -285,15 +465,22 @@ impl eframe::App for DevSpotApp {
                             state.store(ui.ctx(), input_id);
                         }
 
-                        let mut output = egui::TextEdit::singleline(&mut self.query)
-                            .id(input_id)
-                            .hint_text("Type a command: uuid, epoch, b64, b64d, port...")
-                            .desired_width(f32::INFINITY)
-                            .frame(egui::Frame::NONE)
-                            .font(egui::TextStyle::Heading)
-                            .show(ui);
+                        let input_enabled = self.action_menu.is_none();
+                        let mut output = ui
+                            .add_enabled_ui(input_enabled, |ui| {
+                                egui::TextEdit::singleline(&mut self.query)
+                                    .id(input_id)
+                                    .hint_text(
+                                        "Type a command: repo, docker, cmd, config, port, uuid, epoch, b64...",
+                                    )
+                                    .desired_width(f32::INFINITY)
+                                    .frame(egui::Frame::NONE)
+                                    .font(egui::TextStyle::Heading)
+                                    .show(ui)
+                            })
+                            .inner;
 
-                        if self.focus_input_on_show {
+                        if input_enabled && self.focus_input_on_show {
                             output.response.request_focus();
                             self.focus_input_on_show = false;
                         }
@@ -305,7 +492,7 @@ impl eframe::App for DevSpotApp {
                             ui.ctx().request_repaint();
                         }
 
-                        if output.response.changed() {
+                        if input_enabled && output.response.changed() {
                             self.status = None;
                             self.dispatch_query();
                         }
@@ -317,101 +504,110 @@ impl eframe::App for DevSpotApp {
                 let footer_height = 26.0;
                 let list_height = (ui.available_height() - footer_height - 8.0).max(80.0);
                 let mut clicked_item: Option<ActionItem> = None;
+                let mut close_menu_after_click = false;
 
-                egui::ScrollArea::vertical()
-                    .max_height(list_height)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.results.is_empty() {
-                            ui.add_space(18.0);
-                            ui.vertical_centered(|ui| {
+                if let Some(menu) = self.action_menu.as_mut() {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(30, 32, 40))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(64, 72, 94),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("No matching results")
-                                        .color(egui::Color32::from_rgb(140, 140, 155)),
+                                    egui::RichText::new(&menu.title)
+                                        .strong()
+                                        .size(13.0)
+                                        .color(egui::Color32::from_rgb(190, 210, 250)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .fill(egui::Color32::from_rgb(44, 46, 58))
+                                            .corner_radius(egui::CornerRadius::same(6))
+                                            .inner_margin(egui::Margin::symmetric(8, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Esc Back")
+                                                        .size(11.0)
+                                                        .color(egui::Color32::from_rgb(
+                                                            175, 195, 235,
+                                                        )),
+                                                );
+                                            });
+                                    },
                                 );
                             });
-                            return;
-                        }
+                        });
 
-                        for (idx, item) in self.results.iter().enumerate() {
-                            let is_selected = idx == self.selected_index;
-                            let row_fill = if is_selected {
-                                egui::Color32::from_rgb(52, 64, 92)
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            };
-                            let row_stroke = if is_selected {
-                                egui::Stroke::new(1.0, egui::Color32::from_rgb(98, 132, 204))
-                            } else {
-                                egui::Stroke::NONE
-                            };
-
-                            let row_response = egui::Frame::new()
-                                .fill(row_fill)
-                                .stroke(row_stroke)
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(&item.title)
-                                                    .strong()
-                                                    .size(15.0)
-                                                    .color(egui::Color32::from_rgb(240, 242, 248)),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(&item.subtitle)
-                                                    .size(12.0)
-                                                    .color(egui::Color32::from_rgb(165, 170, 185)),
-                                            );
-                                        });
-
-                                        if let Some(badge) = &item.badge {
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    egui::Frame::new()
-                                                        .fill(egui::Color32::from_rgb(44, 46, 58))
-                                                        .corner_radius(egui::CornerRadius::same(6))
-                                                        .inner_margin(egui::Margin::symmetric(
-                                                            8, 3,
-                                                        ))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(badge)
-                                                                    .size(11.0)
-                                                                    .color(egui::Color32::from_rgb(
-                                                                        175, 195, 235,
-                                                                    )),
-                                                            );
-                                                        });
-                                                },
-                                            );
-                                        }
-                                    });
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-
-                            if is_selected && self.scroll_to_selection {
-                                row_response.scroll_to_me(None);
-                                self.scroll_to_selection = false;
+                    ui.add_space(6.0);
+                    let menu_list_height = (list_height - 34.0).max(60.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("action_menu_scroll")
+                        .max_height(menu_list_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (idx, item) in menu.items.iter().enumerate() {
+                                let is_selected = idx == menu.selected_index;
+                                let row_response = render_action_row(
+                                    ui,
+                                    item,
+                                    is_selected,
+                                    &mut menu.scroll_to_selection,
+                                );
+                                if row_response.clicked() {
+                                    menu.selected_index = idx;
+                                    clicked_item = Some(item.clone());
+                                    close_menu_after_click = true;
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("results_scroll")
+                        .max_height(list_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.results.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("No matching results")
+                                            .color(egui::Color32::from_rgb(140, 140, 155)),
+                                    );
+                                });
+                                return;
                             }
 
-                            if row_response.hovered() && !is_selected {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
+                            for (idx, item) in self.results.iter().enumerate() {
+                                let is_selected = idx == self.selected_index;
+                                let row_response = render_action_row(
+                                    ui,
+                                    item,
+                                    is_selected,
+                                    &mut self.scroll_to_selection,
+                                );
 
-                            if row_response.clicked() {
-                                self.selected_index = idx;
-                                clicked_item = Some(item.clone());
-                            }
+                                if row_response.clicked() {
+                                    self.selected_index = idx;
+                                    clicked_item = Some(item.clone());
+                                }
 
-                            ui.add_space(4.0);
-                        }
-                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                }
+
+                if close_menu_after_click {
+                    self.action_menu = None;
+                    self.focus_input_on_show = true;
+                    self.move_cursor_to_end = true;
+                }
 
                 if let Some(item) = clicked_item {
                     self.activate_item(item);
@@ -438,12 +634,21 @@ impl eframe::App for DevSpotApp {
                         );
                     }
                     None => {
+                        let hint = if self.action_menu.is_some() {
+                            "Up/Down Choose  •  Enter Run Action  •  Esc Back"
+                        } else if self
+                            .results
+                            .get(self.selected_index)
+                            .is_some_and(|item| item.has_secondary_actions)
+                        {
+                            "Up/Down Navigate  •  Enter Execute  •  Tab / Cmd+K Actions  •  Esc Hide  •  Option+Space Toggle"
+                        } else {
+                            "Up/Down Navigate  •  Enter Execute  •  Esc Hide  •  Option+Space Toggle"
+                        };
                         ui.label(
-                            egui::RichText::new(
-                                "Up/Down Navigate  •  Enter Execute  •  Esc Hide  •  Option+Space Toggle",
-                            )
-                            .size(11.5)
-                            .color(egui::Color32::from_rgb(130, 134, 150)),
+                            egui::RichText::new(hint)
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(130, 134, 150)),
                         );
                     }
                 });

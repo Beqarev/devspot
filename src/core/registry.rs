@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -116,11 +116,18 @@ impl PluginRegistry {
         }
 
         let mut items = Vec::new();
-        if routed.is_empty() {
-            items = self.overview_items();
-        } else {
-            for plugin in routed {
-                items.extend(plugin.query(raw_query).await?);
+        let mut concrete_keys: HashSet<(&'static str, String)> = HashSet::new();
+        for plugin in routed {
+            let plugin_items = plugin.query(raw_query).await?;
+            for item in &plugin_items {
+                concrete_keys.insert((item.plugin_id, item.payload.clone()));
+            }
+            items.extend(plugin_items);
+        }
+
+        for overview_item in self.overview_items() {
+            if !concrete_keys.contains(&(overview_item.plugin_id, overview_item.payload.clone())) {
+                items.push(overview_item);
             }
         }
 
@@ -132,6 +139,19 @@ impl PluginRegistry {
             PluginError::InvalidInput(format!("Unknown plugin id `{}`", item.plugin_id))
         })?;
         plugin.execute(item).await
+    }
+
+    pub async fn secondary_actions(
+        &self,
+        item: &ActionItem,
+    ) -> Result<Option<(String, Vec<ActionItem>)>, PluginError> {
+        if !item.has_secondary_actions || item.id.starts_with("overview:") {
+            return Ok(None);
+        }
+        let plugin = self.plugin_by_id(item.plugin_id).ok_or_else(|| {
+            PluginError::InvalidInput(format!("Unknown plugin id `{}`", item.plugin_id))
+        })?;
+        plugin.secondary_actions(item).await
     }
 
     fn extract_matched_prefix<'a>(&self, trimmed_query: &'a str) -> Option<(String, &'a str)> {
@@ -152,6 +172,28 @@ impl PluginRegistry {
         for plugin in &self.plugins {
             let plugin_id = plugin.id();
             let badge = Some(plugin.display_name().to_string());
+            let hints = plugin.overview_hints();
+            if !hints.is_empty() {
+                for (payload, title, subtitle) in hints {
+                    let id = if payload.is_empty() {
+                        format!("overview:{plugin_id}")
+                    } else {
+                        format!("overview:{plugin_id}:{payload}")
+                    };
+                    items.push(ActionItem {
+                        id,
+                        plugin_id,
+                        title,
+                        subtitle,
+                        badge: badge.clone(),
+                        payload,
+                        score_hint: None,
+                        has_secondary_actions: false,
+                    });
+                }
+                continue;
+            }
+
             let prefixes = plugin.prefixes();
             if prefixes.is_empty() {
                 items.push(ActionItem {
@@ -162,50 +204,25 @@ impl PluginRegistry {
                     badge,
                     payload: String::new(),
                     score_hint: None,
+                    has_secondary_actions: false,
                 });
                 continue;
             }
 
             for &prefix in prefixes {
-                let (title, subtitle) = overview_copy_for_prefix(prefix, plugin.display_name());
                 items.push(ActionItem {
                     id: format!("overview:{plugin_id}:{prefix}"),
                     plugin_id,
-                    title,
-                    subtitle,
+                    title: prefix.to_string(),
+                    subtitle: format!("{} ({prefix})", plugin.display_name()),
                     badge: badge.clone(),
                     payload: prefix.to_string(),
                     score_hint: None,
+                    has_secondary_actions: false,
                 });
             }
         }
         items
-    }
-}
-
-fn overview_copy_for_prefix(prefix: &str, display_name: &str) -> (String, String) {
-    match prefix {
-        "uuid" => (
-            "uuid".to_string(),
-            "Generate a fresh UUIDv4 and copy to clipboard".to_string(),
-        ),
-        "epoch" => (
-            "epoch [now | <timestamp>]".to_string(),
-            "Show current Unix epoch or convert s/ms to UTC & Local ISO-8601".to_string(),
-        ),
-        "b64" => (
-            "b64 <text>".to_string(),
-            "Encode UTF-8 text into standard Base64".to_string(),
-        ),
-        "b64d" => (
-            "b64d <base64>".to_string(),
-            "Decode standard Base64 back to UTF-8 text".to_string(),
-        ),
-        "port" => (
-            "port [filter]".to_string(),
-            "List listening TCP ports on macOS and kill selected PID".to_string(),
-        ),
-        _ => (prefix.to_string(), format!("{display_name} ({prefix})")),
     }
 }
 
@@ -429,6 +446,7 @@ mod tests {
                     badge: None,
                     payload: "b".to_string(),
                     score_hint: None,
+                    has_secondary_actions: false,
                 },
                 ActionItem {
                     id: "2".to_string(),
@@ -438,6 +456,7 @@ mod tests {
                     badge: None,
                     payload: "a".to_string(),
                     score_hint: None,
+                    has_secondary_actions: false,
                 },
             ],
         });
@@ -467,6 +486,7 @@ mod tests {
             badge: None,
             payload: "hello".to_string(),
             score_hint: None,
+            has_secondary_actions: false,
         };
         let outcome = registry.execute(&valid_item).await.expect("execute");
         assert_eq!(
@@ -660,6 +680,7 @@ mod tests {
                         badge: None,
                         payload: "1".to_string(),
                         score_hint: Some(10),
+                        has_secondary_actions: false,
                     },
                     ActionItem {
                         id: "2".to_string(),
@@ -669,6 +690,7 @@ mod tests {
                         badge: None,
                         payload: "2".to_string(),
                         score_hint: Some(10),
+                        has_secondary_actions: false,
                     },
                     ActionItem {
                         id: "3".to_string(),
@@ -678,6 +700,7 @@ mod tests {
                         badge: None,
                         payload: "3".to_string(),
                         score_hint: Some(99),
+                        has_secondary_actions: false,
                     },
                 ])
             }
@@ -747,5 +770,352 @@ mod tests {
             let items = res.unwrap_or_else(|e| panic!("query `{query}` failed: {e}"));
             assert!(!items.is_empty(), "expected results for `{query}`");
         }
+    }
+
+    #[tokio::test]
+    async fn unprefixed_query_suppresses_matching_overview_and_delegates_secondary_actions() {
+        struct HintPlugin;
+
+        #[async_trait]
+        impl LauncherPlugin for HintPlugin {
+            fn id(&self) -> &'static str {
+                "hinted"
+            }
+
+            fn display_name(&self) -> &'static str {
+                "Hinted"
+            }
+
+            fn prefixes(&self) -> &'static [&'static str] {
+                &["cmd"]
+            }
+
+            fn matches(&self, query: &str) -> bool {
+                query.trim().eq_ignore_ascii_case("gh")
+            }
+
+            fn overview_hints(&self) -> Vec<(String, String, String)> {
+                vec![
+                    (
+                        "cmd".to_string(),
+                        "cmd [filter]".to_string(),
+                        "List commands".to_string(),
+                    ),
+                    (
+                        "gh".to_string(),
+                        "gh — Open GitHub".to_string(),
+                        "https://github.com".to_string(),
+                    ),
+                ]
+            }
+
+            async fn query(&self, _query: &str) -> Result<Vec<ActionItem>, PluginError> {
+                Ok(vec![ActionItem {
+                    id: "hinted:gh".to_string(),
+                    plugin_id: "hinted",
+                    title: "gh — Open GitHub".to_string(),
+                    subtitle: "https://github.com".to_string(),
+                    badge: Some("URL".to_string()),
+                    payload: "gh".to_string(),
+                    score_hint: Some(100),
+                    has_secondary_actions: true,
+                }])
+            }
+
+            async fn execute(&self, _item: &ActionItem) -> Result<ExecutionOutcome, PluginError> {
+                Ok(ExecutionOutcome::HideWindow)
+            }
+
+            async fn secondary_actions(
+                &self,
+                item: &ActionItem,
+            ) -> Result<Option<(String, Vec<ActionItem>)>, PluginError> {
+                Ok(Some((
+                    format!("Actions for {}", item.title),
+                    vec![ActionItem {
+                        id: "hinted:sub".to_string(),
+                        plugin_id: "hinted",
+                        title: "Copy URL".to_string(),
+                        subtitle: item.subtitle.clone(),
+                        badge: None,
+                        payload: item.subtitle.clone(),
+                        score_hint: None,
+                        has_secondary_actions: false,
+                    }],
+                )))
+            }
+        }
+
+        let mut registry = PluginRegistry::new();
+        registry.register(Arc::new(HintPlugin)).expect("register");
+
+        let results = registry.query_and_rank("gh").await.expect("query gh");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "hinted:gh");
+
+        let sub = registry
+            .secondary_actions(&results[0])
+            .await
+            .expect("secondary actions")
+            .expect("some menu");
+        assert_eq!(sub.1.len(), 1);
+        assert_eq!(sub.1[0].id, "hinted:sub");
+
+        let overview_gh = ActionItem {
+            id: "overview:hinted:gh".to_string(),
+            has_secondary_actions: true,
+            ..results[0].clone()
+        };
+        assert!(
+            registry
+                .secondary_actions(&overview_gh)
+                .await
+                .expect("overview secondary")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn secondary_actions_short_circuits_when_disabled_or_overview_and_errors_on_unknown_plugin()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingPlugin {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl LauncherPlugin for CountingPlugin {
+            fn id(&self) -> &'static str {
+                "counting"
+            }
+
+            fn display_name(&self) -> &'static str {
+                "Counting"
+            }
+
+            fn prefixes(&self) -> &'static [&'static str] {
+                &["cnt"]
+            }
+
+            fn matches(&self, _query: &str) -> bool {
+                false
+            }
+
+            async fn query(&self, _query: &str) -> Result<Vec<ActionItem>, PluginError> {
+                Ok(Vec::new())
+            }
+
+            async fn execute(&self, _item: &ActionItem) -> Result<ExecutionOutcome, PluginError> {
+                Ok(ExecutionOutcome::HideWindow)
+            }
+
+            async fn secondary_actions(
+                &self,
+                _item: &ActionItem,
+            ) -> Result<Option<(String, Vec<ActionItem>)>, PluginError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(("Menu".to_string(), Vec::new())))
+            }
+        }
+
+        let plugin = Arc::new(CountingPlugin {
+            calls: AtomicUsize::new(0),
+        });
+        let mut registry = PluginRegistry::new();
+        registry
+            .register(Arc::clone(&plugin) as Arc<dyn LauncherPlugin>)
+            .expect("register");
+
+        let no_secondary = ActionItem {
+            id: "counting:item:1".to_string(),
+            plugin_id: "counting",
+            title: "Item".to_string(),
+            subtitle: "Sub".to_string(),
+            badge: None,
+            payload: "1".to_string(),
+            score_hint: None,
+            has_secondary_actions: false,
+        };
+        assert!(
+            registry
+                .secondary_actions(&no_secondary)
+                .await
+                .expect("disabled secondary")
+                .is_none()
+        );
+        assert_eq!(plugin.calls.load(Ordering::SeqCst), 0);
+
+        let overview_item = ActionItem {
+            id: "overview:counting:cnt".to_string(),
+            has_secondary_actions: true,
+            ..no_secondary.clone()
+        };
+        assert!(
+            registry
+                .secondary_actions(&overview_item)
+                .await
+                .expect("overview secondary")
+                .is_none()
+        );
+        assert_eq!(plugin.calls.load(Ordering::SeqCst), 0);
+
+        let enabled = ActionItem {
+            has_secondary_actions: true,
+            ..no_secondary.clone()
+        };
+        let menu = registry
+            .secondary_actions(&enabled)
+            .await
+            .expect("enabled secondary")
+            .expect("some menu");
+        assert_eq!(menu.0, "Menu");
+        assert_eq!(plugin.calls.load(Ordering::SeqCst), 1);
+
+        let unknown_plugin = ActionItem {
+            plugin_id: "missing_plugin",
+            has_secondary_actions: true,
+            ..no_secondary
+        };
+        let err = registry
+            .secondary_actions(&unknown_plugin)
+            .await
+            .expect_err("unknown plugin errors");
+        assert!(matches!(err, PluginError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn all_five_plugins_register_and_suppress_duplicate_custom_command_overview() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use crate::core::command::{CommandOutput, CommandRunner};
+        use crate::core::config::{
+            ConfigStore, CustomCommandConfig, CustomCommandKind, DevSpotConfig,
+        };
+        use crate::plugins::custom_commands::CustomCommandsPlugin;
+        use crate::plugins::dev_utils::DevUtilsPlugin;
+        use crate::plugins::docker::DockerPlugin;
+        use crate::plugins::port_killer::PortKillerPlugin;
+        use crate::plugins::repo_opener::RepoOpenerPlugin;
+
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        struct NoopRunner;
+
+        #[async_trait]
+        impl CommandRunner for NoopRunner {
+            async fn run(
+                &self,
+                _program: &str,
+                _args: &[&str],
+            ) -> Result<CommandOutput, PluginError> {
+                Ok(CommandOutput {
+                    status_success: true,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("devspot-reg-{nanos}-{seq}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.toml");
+
+        let cfg = DevSpotConfig {
+            commands: vec![CustomCommandConfig {
+                trigger: "gh".to_string(),
+                title: "Open GitHub".to_string(),
+                subtitle: None,
+                kind: CustomCommandKind::Url,
+                target: "https://github.com".to_string(),
+                in_terminal: false,
+                cwd: None,
+            }],
+            ..DevSpotConfig::default()
+        };
+        let store = Arc::new(ConfigStore::new(cfg_path.clone(), cfg));
+        let runner: Arc<dyn CommandRunner> = Arc::new(NoopRunner);
+
+        let mut registry = PluginRegistry::new();
+        registry
+            .register(Arc::new(DevUtilsPlugin::new()))
+            .expect("dev_utils");
+        registry
+            .register(Arc::new(PortKillerPlugin::new(Arc::clone(&runner))))
+            .expect("port_killer");
+        registry
+            .register(Arc::new(RepoOpenerPlugin::new(
+                Arc::clone(&store),
+                Arc::clone(&runner),
+            )))
+            .expect("repo_opener");
+        registry
+            .register(Arc::new(DockerPlugin::new(
+                Arc::clone(&store),
+                Arc::clone(&runner),
+            )))
+            .expect("docker");
+        registry
+            .register(Arc::new(CustomCommandsPlugin::new(
+                Arc::clone(&store),
+                runner,
+            )))
+            .expect("custom_commands");
+
+        assert_eq!(registry.plugins().len(), 5);
+
+        // Empty query dynamically includes custom command overview hints
+        let overview = registry.query_and_rank("").await.expect("overview");
+        assert!(
+            overview
+                .iter()
+                .any(|item| item.id == "overview:custom_commands:gh")
+        );
+        assert!(
+            overview
+                .iter()
+                .any(|item| item.id == "overview:custom_commands:cmd")
+        );
+
+        let gh_results = registry.query_and_rank("gh").await.expect("query gh");
+        assert!(!gh_results.is_empty());
+        assert_eq!(gh_results[0].id, "custom_commands:run:0");
+        assert!(
+            !gh_results
+                .iter()
+                .any(|item| item.id == "overview:custom_commands:gh")
+        );
+
+        let epc_results = registry.query_and_rank("epc").await.expect("query epc");
+        assert!(!epc_results.is_empty());
+        assert!(epc_results[0].title.starts_with("epoch"));
+
+        // Reloading config dynamically updates overview_hints()
+        std::fs::write(
+            &cfg_path,
+            "[[commands]]\ntrigger = \"linear\"\ntitle = \"Linear\"\nkind = \"url\"\ntarget = \"https://linear.app\"\n",
+        )
+        .expect("write updated config");
+        store.reload().await.expect("reload config");
+
+        let updated_overview = registry.query_and_rank("").await.expect("updated overview");
+        assert!(
+            updated_overview
+                .iter()
+                .any(|item| item.id == "overview:custom_commands:linear")
+        );
+        assert!(
+            !updated_overview
+                .iter()
+                .any(|item| item.id == "overview:custom_commands:gh")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

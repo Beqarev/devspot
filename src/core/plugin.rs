@@ -30,6 +30,7 @@ pub struct ActionItem {
     pub badge: Option<String>,
     pub payload: String,
     pub score_hint: Option<u32>,
+    pub has_secondary_actions: bool,
 }
 
 /// Outcome returned after executing an `ActionItem`.
@@ -45,6 +46,10 @@ pub enum ExecutionOutcome {
         refresh_query: bool,
         hide_after: bool,
     },
+    ShowActions {
+        title: String,
+        items: Vec<ActionItem>,
+    },
     HideWindow,
     Refresh,
 }
@@ -58,4 +63,17 @@ pub trait LauncherPlugin: Send + Sync {
     fn matches(&self, query: &str) -> bool;
     async fn query(&self, query: &str) -> Result<Vec<ActionItem>, PluginError>;
     async fn execute(&self, item: &ActionItem) -> Result<ExecutionOutcome, PluginError>;
+
+    /// Optional `(prefix_payload, title, subtitle)` overview rows shown when query is empty or fuzzy-searched.
+    fn overview_hints(&self) -> Vec<(String, String, String)> {
+        Vec::new()
+    }
+
+    /// Optional contextual action menu (`Tab` / `Cmd+K`) for an `ActionItem` with `has_secondary_actions == true`.
+    async fn secondary_actions(
+        &self,
+        _item: &ActionItem,
+    ) -> Result<Option<(String, Vec<ActionItem>)>, PluginError> {
+        Ok(None)
+    }
 }

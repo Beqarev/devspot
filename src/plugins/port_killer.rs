@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+pub use crate::core::command::{CommandOutput, CommandRunner, TokioCommandRunner};
 use crate::core::plugin::{ActionItem, ExecutionOutcome, LauncherPlugin, PluginError};
 
 /// Parsed listening TCP socket entry from macOS `lsof`.
@@ -12,45 +13,6 @@ pub struct PortEntry {
     pub process_name: String,
     pub user: String,
     pub address: String,
-}
-
-/// Captured subprocess output for testable command execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandOutput {
-    pub status_success: bool,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
-/// Mockable async subprocess execution seam.
-#[async_trait]
-pub trait CommandRunner: Send + Sync {
-    async fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, PluginError>;
-}
-
-/// Production `CommandRunner` backed by `tokio::process::Command`.
-#[derive(Debug, Default)]
-pub struct TokioCommandRunner;
-
-#[async_trait]
-impl CommandRunner for TokioCommandRunner {
-    async fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, PluginError> {
-        let output = tokio::process::Command::new(program)
-            .args(args)
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|err| PluginError::CommandFailed {
-                command: format!("{program} {}", args.join(" ")),
-                reason: err.to_string(),
-            })?;
-
-        Ok(CommandOutput {
-            status_success: output.status.success(),
-            stdout: output.stdout,
-            stderr: output.stderr,
-        })
-    }
 }
 
 /// Plugin that lists listening TCP ports via `lsof` and kills selected PIDs.
@@ -158,6 +120,14 @@ impl LauncherPlugin for PortKillerPlugin {
         extract_filter(query).is_some()
     }
 
+    fn overview_hints(&self) -> Vec<(String, String, String)> {
+        vec![(
+            "port".to_string(),
+            "port [filter]".to_string(),
+            "List listening TCP ports on macOS and kill selected PID".to_string(),
+        )]
+    }
+
     async fn query(&self, query: &str) -> Result<Vec<ActionItem>, PluginError> {
         let filter = extract_filter(query).unwrap_or_default();
         let output = self
@@ -197,6 +167,7 @@ impl LauncherPlugin for PortKillerPlugin {
                 badge: Some(format!("PORT {}", entry.port)),
                 payload: entry.pid.to_string(),
                 score_hint: Some(100),
+                has_secondary_actions: false,
             })
             .collect();
 
@@ -401,6 +372,7 @@ postgres 200 beqa 22u IPv4 0x2 0t0 TCP 127.0.0.1:5432 (LISTEN)
             badge: None,
             payload: "1234".to_string(),
             score_hint: None,
+            has_secondary_actions: false,
         };
 
         let ok = plugin.execute(&item).await.expect("kill succeeds");
@@ -571,6 +543,7 @@ Google\\x20Chrome 200 beqa 22u IPv4 0x2 0t0 TCP 127.0.0.1:9222 (LISTEN)
             badge: None,
             payload: String::new(),
             score_hint: None,
+            has_secondary_actions: false,
         };
 
         for bad_pid in ["0", "", "   ", "abc", "-1"] {

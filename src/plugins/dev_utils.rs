@@ -77,6 +77,31 @@ impl LauncherPlugin for DevUtilsPlugin {
         Self::parse_command(query).is_some()
     }
 
+    fn overview_hints(&self) -> Vec<(String, String, String)> {
+        vec![
+            (
+                "uuid".to_string(),
+                "uuid".to_string(),
+                "Generate a fresh UUIDv4 and copy to clipboard".to_string(),
+            ),
+            (
+                "epoch".to_string(),
+                "epoch [now | <timestamp>]".to_string(),
+                "Show current Unix epoch or convert s/ms to UTC & Local ISO-8601".to_string(),
+            ),
+            (
+                "b64".to_string(),
+                "b64 <text>".to_string(),
+                "Encode UTF-8 text into standard Base64".to_string(),
+            ),
+            (
+                "b64d".to_string(),
+                "b64d <base64>".to_string(),
+                "Decode standard Base64 back to UTF-8 text".to_string(),
+            ),
+        ]
+    }
+
     async fn query(&self, query: &str) -> Result<Vec<ActionItem>, PluginError> {
         let Some(command) = Self::parse_command(query) else {
             return Ok(Vec::new());
@@ -93,6 +118,7 @@ impl LauncherPlugin for DevUtilsPlugin {
                     badge: Some("UUID".to_string()),
                     payload: value,
                     score_hint: Some(100),
+                    has_secondary_actions: false,
                 }])
             }
             DevUtilsCommand::Epoch(arg) => build_epoch_items(self.id(), &arg),
@@ -106,6 +132,7 @@ impl LauncherPlugin for DevUtilsPlugin {
                         badge: Some("B64".to_string()),
                         payload: String::new(),
                         score_hint: Some(50),
+                        has_secondary_actions: false,
                     }]);
                 }
 
@@ -118,6 +145,7 @@ impl LauncherPlugin for DevUtilsPlugin {
                     badge: Some("B64".to_string()),
                     payload: encoded,
                     score_hint: Some(100),
+                    has_secondary_actions: false,
                 }])
             }
             DevUtilsCommand::Base64Decode(payload) => {
@@ -130,6 +158,7 @@ impl LauncherPlugin for DevUtilsPlugin {
                         badge: Some("UTF-8".to_string()),
                         payload: String::new(),
                         score_hint: Some(50),
+                        has_secondary_actions: false,
                     }]);
                 }
 
@@ -150,6 +179,7 @@ impl LauncherPlugin for DevUtilsPlugin {
                     badge: Some("UTF-8".to_string()),
                     payload: decoded,
                     score_hint: Some(100),
+                    has_secondary_actions: false,
                 }])
             }
         }
@@ -200,6 +230,7 @@ fn build_epoch_items(plugin_id: &'static str, arg: &str) -> Result<Vec<ActionIte
                 badge: Some("EPOCH s".to_string()),
                 payload: secs,
                 score_hint: Some(100),
+                has_secondary_actions: false,
             },
             ActionItem {
                 id: "dev_utils:epoch:now_ms".to_string(),
@@ -209,6 +240,7 @@ fn build_epoch_items(plugin_id: &'static str, arg: &str) -> Result<Vec<ActionIte
                 badge: Some("EPOCH ms".to_string()),
                 payload: millis,
                 score_hint: Some(95),
+                has_secondary_actions: false,
             },
             ActionItem {
                 id: "dev_utils:epoch:now_utc".to_string(),
@@ -218,6 +250,7 @@ fn build_epoch_items(plugin_id: &'static str, arg: &str) -> Result<Vec<ActionIte
                 badge: Some("UTC".to_string()),
                 payload: utc_iso,
                 score_hint: Some(90),
+                has_secondary_actions: false,
             },
             ActionItem {
                 id: "dev_utils:epoch:now_local".to_string(),
@@ -227,6 +260,7 @@ fn build_epoch_items(plugin_id: &'static str, arg: &str) -> Result<Vec<ActionIte
                 badge: Some("LOCAL".to_string()),
                 payload: local_iso,
                 score_hint: Some(85),
+                has_secondary_actions: false,
             },
         ]);
     }
@@ -277,6 +311,7 @@ fn build_epoch_items(plugin_id: &'static str, arg: &str) -> Result<Vec<ActionIte
             badge: Some("UTC".to_string()),
             payload: utc_iso,
             score_hint: Some(100),
+            has_secondary_actions: false,
         },
         ActionItem {
             id: "dev_utils:epoch:local".to_string(),
@@ -286,6 +321,7 @@ fn build_epoch_items(plugin_id: &'static str, arg: &str) -> Result<Vec<ActionIte
             badge: Some("LOCAL".to_string()),
             payload: local_iso,
             score_hint: Some(95),
+            has_secondary_actions: false,
         },
     ])
 }

@@ -16,3 +16,6 @@ async-trait = "0.1.92"
 uuid = { version = "1.29.3", features = ["v4"] }
 chrono = "0.4.44"
 base64 = "0.23.1"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.0"
+walkdir = "2.5.1"
